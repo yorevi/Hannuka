@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32-C3 Light Controller</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --flame: #f97316;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+      max-width: 520px; margin-inline: auto;
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 16px; gap: 10px;
+    }
+    h1 { font-size: 1.25rem; margin: 0; }
+    .status { font-size: 0.8rem; color: var(--muted); }
+    button {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 10px 14px; border-radius: 10px; font-weight: 600; cursor: pointer;
+      transition: transform 0.05s, background 0.15s;
+    }
+    button:active { transform: scale(0.97); }
+    button.primary { background: var(--accent); border-color: var(--accent); }
+    button.danger { background: #dc2626; border-color: #dc2626; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px; margin-bottom: 14px;
+    }
+    .card-header {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 12px;
+    }
+    .card-title { font-size: 1rem; font-weight: 700; }
+    .quick-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .quick-actions button { padding: 6px 10px; font-size: 0.8rem; }
+    .grid-9 {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+    }
+    .node-btn {
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 12px 8px; border-radius: 12px; background: #0f172a;
+      border: 2px solid var(--border); gap: 6px;
+    }
+    .node-btn.flame-on {
+      border-color: var(--flame);
+      background: rgba(249, 115, 22, 0.18);
+      box-shadow: 0 0 12px rgba(249, 115, 22, 0.35);
+    }
+    .swatch {
+      width: 28px; height: 28px; border-radius: 50%;
+      border: 2px solid rgba(255,255,255,0.4);
+    }
+    .label { font-size: 0.8rem; color: var(--muted); }
+    .picker-row {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    }
+    input[type="color"] {
+      width: 48px; height: 36px; border: none; background: none; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Lighting Control</h1>
+      <div id="status" class="status">Disconnected</div>
+    </div>
+    <button id="connectBtn" class="primary">Connect BLE</button>
+  </header>
+
+  <div class="card">
+    <div class="card-header">
+      <span class="card-title">Master Controls</span>
+      <div class="quick-actions">
+        <button id="allOffBtn" class="danger" disabled>All Off</button>
+      </div>
+    </div>
+    <div class="status">Tap any RGB node to apply the active brush color, or toggle individual flames below.</div>
+  </div>
+
+  <!-- WS2812D RGB SECTION -->
+  <div class="card">
+    <div class="card-header">
+      <span class="card-title">WS2812D RGB LEDs (9)</span>
+      <div class="quick-actions">
+        <button id="allRgbSetBtn" disabled>Apply All</button>
+        <button id="allRgbOffBtn" disabled>RGB Off</button>
+      </div>
+    </div>
+    <div class="picker-row">
+      <span>Active Brush Color:</span>
+      <div style="display:flex; align-items:center; gap:8px;">
+        <input type="color" id="colorPicker" value="#ffaa33" />
+      </div>
+    </div>
+    <div class="grid-9" id="rgbGrid"></div>
+  </div>
+
+  <!-- FLAME LED SECTION -->
+  <div class="card">
+    <div class="card-header">
+      <span class="card-title">Flame LED Modules (9)</span>
+      <div class="quick-actions">
+        <button id="allFlamesOnBtn" disabled>Flames On</button>
+        <button id="allFlamesOffBtn" disabled>Flames Off</button>
+      </div>
+    </div>
+    <div class="grid-9" id="flameGrid"></div>
+  </div>
+
+  <script>
+    const SERVICE_UUID = "19b10000-e8f2-537e-4f6c-d104768a1214";
+    const CHAR_UUID    = "19b10001-e8f2-537e-4f6c-d104768a1214";
+
+    let bleDevice = null;
+    let stateChar = null;
+
+    // State: 9 RGB triplets + 9 boolean flames
+    const rgbState = Array.from({ length: 9 }, () => [0, 0, 0]);
+    const flameState = Array(9).fill(false);
+
+    const statusEl = document.getElementById("status");
+    const connectBtn = document.getElementById("connectBtn");
+    const colorPicker = document.getElementById("colorPicker");
+    const rgbGrid = document.getElementById("rgbGrid");
+    const flameGrid = document.getElementById("flameGrid");
+
+    const controlButtons = [
+      document.getElementById("allOffBtn"),
+      document.getElementById("allRgbSetBtn"),
+      document.getElementById("allRgbOffBtn"),
+      document.getElementById("allFlamesOnBtn"),
+      document.getElementById("allFlamesOffBtn")
+    ];
+
+    function hexToRgb(hex) {
+      const num = parseInt(hex.slice(1), 16);
+      return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+    }
+
+    function rgbToCss([r, g, b]) {
+      return `rgb(${r}, ${g}, ${b})`;
+    }
+
+    function buildUI() {
+      rgbGrid.innerHTML = "";
+      for (let i = 0; i < 9; i++) {
+        const btn = document.createElement("button");
+        btn.className = "node-btn";
+        btn.disabled = !stateChar;
+        const [r, g, b] = rgbState[i];
+        const isOff = r === 0 && g === 0 && b === 0;
+        btn.innerHTML = `
+          <div class="swatch" style="background:${rgbToCss(rgbState[i])}"></div>
+          <span class="label">RGB ${i + 1} ${isOff ? "(Off)" : ""}</span>
+        `;
+        btn.onclick = () => {
+          const brush = hexToRgb(colorPicker.value);
+          // Toggle off if already matching brush color, else apply brush
+          if (r === brush[0] && g === brush[1] && b === brush[2]) {
+            rgbState[i] = [0, 0, 0];
+          } else {
+            rgbState[i] = brush;
+          }
+          renderAndSend();
+        };
+        rgbGrid.appendChild(btn);
+      }
+
+      flameGrid.innerHTML = "";
+      for (let i = 0; i < 9; i++) {
+        const btn = document.createElement("button");
+        btn.className = "node-btn" + (flameState[i] ? " flame-on" : "");
+        btn.disabled = !stateChar;
+        btn.innerHTML = `
+          <span style="font-size:1.3rem;">${flameState[i] ? "🔥" : "🕯️"}</span>
+          <span class="label">Flame ${i + 1}</span>
+        `;
+        btn.onclick = () => {
+          flameState[i] = !flameState[i];
+          renderAndSend();
+        };
+        flameGrid.appendChild(btn);
+      }
+    }
+
+    async function sendState() {
+      if (!stateChar) return;
+      const payload = new Uint8Array(29);
+      for (let i = 0; i < 9; i++) {
+        payload[i * 3]     = rgbState[i][0];
+        payload[i * 3 + 1] = rgbState[i][1];
+        payload[i * 3 + 2] = rgbState[i][2];
+      }
+      let mask = 0;
+      for (let i = 0; i < 9; i++) {
+        if (flameState[i]) mask |= (1 << i);
+      }
+      payload[27] = mask & 0xFF;        // GPA0 - GPA7
+      payload[28] = (mask >> 8) & 0x01; // GPB0
+
+      try {
+        await stateChar.writeValueWithoutResponse(payload);
+      } catch (err) {
+        console.error("BLE Write failed:", err);
+        statusEl.textContent = "Write error - reconnect";
+      }
+    }
+
+    function renderAndSend() {
+      buildUI();
+      sendState();
+    }
+
+    function setConnectedState(connected) {
+      controlButtons.forEach(b => b.disabled = !connected);
+      connectBtn.textContent = connected ? "Disconnect" : "Connect BLE";
+      statusEl.textContent = connected ? `Connected: ${bleDevice.name}` : "Disconnected";
+      buildUI();
+    }
+
+    connectBtn.onclick = async () => {
+      if (bleDevice && bleDevice.gatt.connected) {
+        bleDevice.gatt.disconnect();
+        return;
+      }
+      if (!navigator.bluetooth) {
+        alert("Web Bluetooth is not supported in this browser. Use Chrome on Android/Desktop or Bluefy on iOS.");
+        return;
+      }
+      try {
+        statusEl.textContent = "Scanning...";
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [SERVICE_UUID] }]
+        });
+        bleDevice.addEventListener("gattserverdisconnected", () => {
+          stateChar = null;
+          setConnectedState(false);
+        });
+        statusEl.textContent = "Connecting...";
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        stateChar = await service.getCharacteristic(CHAR_UUID);
+
+        // Sync existing hardware state upon connect
+        const val = await stateChar.readValue();
+        if (val.byteLength >= 29) {
+          for (let i = 0; i < 9; i++) {
+            rgbState[i] = [val.getUint8(i * 3), val.getUint8(i * 3 + 1), val.getUint8(i * 3 + 2)];
+          }
+          const mask = val.getUint8(27) | (val.getUint8(28) << 8);
+          for (let i = 0; i < 9; i++) {
+            flameState[i] = Boolean((mask >> i) & 1);
+          }
+        }
+        setConnectedState(true);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "Connection cancelled or failed";
+      }
+    };
+
+    document.getElementById("allOffBtn").onclick = () => {
+      for (let i = 0; i < 9; i++) {
+        rgbState[i] = [0, 0, 0];
+        flameState[i] = false;
+      }
+      renderAndSend();
+    };
+    document.getElementById("allRgbSetBtn").onclick = () => {
+      const brush = hexToRgb(colorPicker.value);
+      for (let i = 0; i < 9; i++) rgbState[i] = [...brush];
+      renderAndSend();
+    };
+    document.getElementById("allRgbOffBtn").onclick = () => {
+      for (let i = 0; i < 9; i++) rgbState[i] = [0, 0, 0];
+      renderAndSend();
+    };
+    document.getElementById("allFlamesOnBtn").onclick = () => {
+      flameState.fill(true);
+      renderAndSend();
+    };
+    document.getElementById("allFlamesOffBtn").onclick = () => {
+      flameState.fill(false);
+      renderAndSend();
+    };
+
+    buildUI();
+  </script>
+</body>
+</html>
